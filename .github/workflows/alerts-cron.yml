@@ -1,0 +1,23 @@
+name: Scheduled Alert Checks
+
+on:
+  schedule:
+    # Runs daily at 08:00 UTC (01:30 PM IST)
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+
+jobs:
+  run-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Run threshold alert rules
+        env:
+          INGEST_DB_URL: ${{ secrets.INGEST_DB_URL }}
+          READONLY_DB_URL: ${{ secrets.READONLY_DB_URL }}
+        run: python backend/scripts/run_alerts_cron.py

@@ -1,0 +1,35 @@
+# Render Blueprint for free-tier backend deployment
+services:
+  - type: web
+    name: agentic-data-analyst-api
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: INGEST_DB_URL
+        sync: false
+      - key: READONLY_DB_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: MAX_UPLOAD_MB
+        value: "20"
+      - key: MAX_SQL_ROWS
+        value: "500"
+      - key: SQL_TIMEOUT_MS
+        value: "5000"
+      - key: MAX_AGENT_RETRIES
+        value: "3"
