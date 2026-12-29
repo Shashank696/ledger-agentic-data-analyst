@@ -39,7 +39,7 @@ Ask plain-English, Gujarati, or Gujlish questions about any CSV or Excel spreads
 ## Architecture
 
 ```text
-React + Vite Frontend (frontend/frontend)
+React + Vite Frontend (frontend/)
    │  SSE live status stream • inline 3D voice • Plotly drill-down
    ▼
 FastAPI Backend (backend/app)
@@ -72,7 +72,7 @@ Health check: `http://localhost:8000/health`
 
 ### 2. Frontend
 ```powershell
-cd frontend\frontend
+cd frontend
 npm install
 npm run dev
 ```
@@ -87,8 +87,8 @@ Open `http://localhost:5173`.
 .\backend\venv\Scripts\python.exe backend\tests\eval_suite.py
 
 # Run Frontend Linter & Production Build
-npm --prefix frontend\frontend run lint
-npm --prefix frontend\frontend run build
+npm --prefix frontend run lint
+npm --prefix frontend run build
 ```
 
 Current verified results:
@@ -102,6 +102,6 @@ Current verified results:
 
 1. **Dual PostgreSQL Roles:** Run [`backend/sql/roles_setup.sql`](backend/sql/roles_setup.sql) in your Supabase or Neon SQL Editor (use the **Session Pooler** URL for IPv4 networks), then set `INGEST_DB_URL` and `READONLY_DB_URL` separately.
 2. **Backend (Render):** Deploy with [`render.yaml`](render.yaml) (or [`backend/Dockerfile`](backend/Dockerfile)) and set `INGEST_DB_URL`, `READONLY_DB_URL`, `GEMINI_API_KEY`, `GROQ_API_KEY`, and `ALLOWED_ORIGINS`.
-3. **Frontend (Vercel):** Deploy `frontend/frontend` (includes [`vercel.json`](frontend/frontend/vercel.json)) and set `VITE_API_URL` to your Render backend URL.
+3. **Frontend (Vercel):** Deploy `frontend` (includes [`vercel.json`](frontend/vercel.json)) and set `VITE_API_URL` to your Render backend URL.
 4. **Scheduled Alert Checks (GitHub Actions):** [`.github/workflows/alerts-cron.yml`](.github/workflows/alerts-cron.yml) runs `backend/scripts/run_alerts_cron.py` daily at 08:00 UTC. Add `INGEST_DB_URL` and `READONLY_DB_URL` as GitHub repository secrets.
 5. **Storage Cleanup:** Call `POST /maintenance/cleanup?days=30` periodically to stay safely under Supabase's 500 MB free-tier cap.
