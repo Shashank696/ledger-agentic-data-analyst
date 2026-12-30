@@ -326,6 +326,12 @@ def generate_chart_and_explain_node(state: AgentState) -> Dict[str, Any]:
         else f"Total returned rows: {preview.returned_rows if preview else 0}."
     )
 
+    alt_metrics = [
+        c.name for c in state.get("columns", [])
+        if not is_identifier_meta(c) and c.inferred_type in ("integer", "float", "currency")
+    ]
+    metrics_note = f"Available numeric metrics: {alt_metrics}." if len(alt_metrics) >= 2 else ""
+
     system_prompt = (
         "You are a friendly, plain-English data analyst writing for a non-technical business user. "
         "Explain the answer clearly in 1-3 short, simple sentences using ONLY the numbers from the data preview or analytics summary. "
@@ -334,7 +340,10 @@ def generate_chart_and_explain_node(state: AgentState) -> Dict[str, Any]:
         "(or simple Gujarati if the entire question is written in Gujarati script).\n"
         "- Avoid heavy jargon (if mentioning correlation or outliers, explain briefly what it means in everyday words).\n"
         "- Format money and percentages clearly when obvious (e.g., 47,927.65 or 23.55%).\n"
-        "- Do NOT invent numbers or add filler.\n"
+        "- Assumption transparency: for ANY ambiguous question (such as 'top 5', 'best', 'worst', 'compare', "
+        "or unspecified metric/filter/period) where multiple valid options exist, clearly state the metric or rule you chose "
+        "and briefly offer 1-2 other options (e.g., 'Ranked by mar_cap_crore — want to see this by sales_qtr_crore instead?').\n"
+        "- Do NOT invent numbers, add filler, or claim permanent memory across future threads.\n"
         "Rules for ChartSpec (only column names, never data arrays):\n"
         "- Set should_chart=false for simple lookups ('what is X and Y?'), key-value rows, fewer than 3 rows, "
         "or metrics with incompatible units/scales (like dollars alongside percentages/ratios such as NPV and IRR).\n"
@@ -344,6 +353,7 @@ def generate_chart_and_explain_node(state: AgentState) -> Dict[str, Any]:
     user_prompt = (
         f"User Question: {state['user_message']}\n"
         f"Route: {state.get('route')}\n"
+        f"{metrics_note}\n"
         f"Result Columns: {preview_cols}\n"
         f"{truncated_note}\n"
         f"Analytics Summary: {json.dumps(analytics_summary, default=str) if analytics_summary else 'None'}\n"
