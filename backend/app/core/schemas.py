@@ -83,7 +83,7 @@ class PlanDecision(BaseModel):
     analytics_tool: Optional[
         Literal["summary_stats", "correlation_matrix", "detect_anomalies", "forecast_timeseries"]
     ] = None
-    analytics_params: Dict[str, Any] = Field(default_factory=dict)
+    analytics_params: Optional[Dict[str, Any]] = None
     direct_answer: Optional[str] = None
 
 

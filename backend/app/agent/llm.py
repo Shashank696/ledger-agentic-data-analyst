@@ -10,8 +10,8 @@ from app.core.config import get_settings
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
-# Remember at runtime if a provider/model rejects thinking_budget or reasoning_effort
-_gemini_thinking_supported: bool = True
+# Remember at runtime if a provider/model rejects reasoning_effort
+_gemini_thinking_supported: bool = False
 _groq_reasoning_supported: bool = True
 
 
