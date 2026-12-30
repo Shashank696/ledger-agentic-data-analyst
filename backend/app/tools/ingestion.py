@@ -7,6 +7,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
+import warnings
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,7 @@ from sqlalchemy import Boolean, Date, DateTime, Float, Integer, MetaData, Table,
 
 from app.core.config import get_settings
 from app.core.schemas import ColumnMeta, DataQualityReport
-from app.db.connection import get_write_engine
+from app.db.connection import ensure_readonly_grants, get_write_engine
 from app.tools.semantics import detect_is_identifier, is_measurable_numeric
 from app.tools.sheet_structure import analyze_sheet_structure, detect_header_row_smart, serialize_blocks_summary
 
@@ -329,8 +330,10 @@ def _clean_and_infer_column(
             if iso_ratio >= 0.7:
                 parsed_dt = pd.to_datetime(non_null, errors="coerce")
             else:
-                parsed_dmy = pd.to_datetime(non_null, errors="coerce", dayfirst=True)
-                parsed_mdy = pd.to_datetime(non_null, errors="coerce", dayfirst=False)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    parsed_dmy = pd.to_datetime(non_null, errors="coerce", dayfirst=True)
+                    parsed_mdy = pd.to_datetime(non_null, errors="coerce", dayfirst=False)
                 parsed_dt = parsed_mdy if parsed_mdy.notna().mean() > parsed_dmy.notna().mean() else parsed_dmy
             if parsed_dt.notna().mean() >= 0.85:
                 has_time = bool(((parsed_dt.dropna().dt.hour != 0) | (parsed_dt.dropna().dt.minute != 0)).any())
@@ -548,17 +551,14 @@ def ingest_file(
         try:
             with raw_conn.cursor() as cur:
                 cur.copy_expert(copy_sql, csv_buf, size=65536)
-                # Ensure dedicated read-only role can SELECT newly created tables
-                # (needed on Supabase where ALTER DEFAULT PRIVILEGES FOR ROLE is restricted).
-                cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'analyst_readonly'")
-                if cur.fetchone():
-                    cur.execute(f'GRANT SELECT ON TABLE "{table_name}" TO analyst_readonly')
             raw_conn.commit()
         except Exception:
             raw_conn.rollback()
             raise
         finally:
             raw_conn.close()
+        # Dynamically grant SELECT on the new dataset table to the actual READONLY_DB_URL role
+        ensure_readonly_grants(table_name)
         logger.info(
             "Ingested %d rows into %s (parse+clean=%.2fs, pg_copy=%.2fs, total=%.2fs)",
             len(clean_df),

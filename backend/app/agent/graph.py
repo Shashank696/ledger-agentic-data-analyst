@@ -48,6 +48,7 @@ class AgentState(TypedDict, total=False):
     last_error: Optional[str]
     retries: int
     max_retries: int
+    fatal_error: bool
 
     answer: str
     plotly_json: Optional[Dict[str, Any]]
@@ -107,6 +108,7 @@ def load_context_node(state: AgentState) -> Dict[str, Any]:
         "schema_prompt": schema_prompt,
         "retries": 0,
         "last_error": None,
+        "fatal_error": False,
         "max_retries": get_settings().max_agent_retries,
     }
 
@@ -160,6 +162,23 @@ def plan_and_route_node(state: AgentState) -> Dict[str, Any]:
     }
 
 
+def _is_non_retryable_db_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "insufficientprivilege",
+            "insufficient privilege",
+            "permission denied",
+            "authentication failed",
+            "password authentication",
+            "connection refused",
+            "could not translate host name",
+            "is not configured",
+        )
+    )
+
+
 def execute_tool_node(state: AgentState) -> Dict[str, Any]:
     plan = state.get("plan")
     if plan is None:
@@ -173,6 +192,7 @@ def execute_tool_node(state: AgentState) -> Dict[str, Any]:
             "route": "direct",
             "answer": plan.direct_answer or "I need a bit more detail to answer that.",
             "last_error": None,
+            "fatal_error": False,
             "sql_or_code": None,
             "result_df": None,
             "table_preview": None,
@@ -191,6 +211,7 @@ def execute_tool_node(state: AgentState) -> Dict[str, Any]:
                 "sql_or_code": safe_sql,
                 "analytics_summary": None,
                 "last_error": None,
+                "fatal_error": False,
             }
 
         if plan.route == "analytics":
@@ -205,15 +226,18 @@ def execute_tool_node(state: AgentState) -> Dict[str, Any]:
                 "sql_or_code": code_desc,
                 "analytics_summary": summary,
                 "last_error": None,
+                "fatal_error": False,
             }
 
         raise ValueError(f"Unsupported route: {plan.route}")
     except Exception as exc:
         logger.warning("Tool execution error (route=%s): %s", plan.route, exc)
+        is_fatal = _is_non_retryable_db_error(exc)
         return {
             "last_error": str(exc),
+            "fatal_error": is_fatal,
             "sql_or_code": plan.sql_query or f"-- analytics:{plan.analytics_tool}",
-            "retries": state.get("retries", 0) + 1,
+            "retries": state.get("retries", 0) + (0 if is_fatal else 1),
         }
 
 
@@ -221,6 +245,8 @@ def _route_after_execute(state: AgentState) -> str:
     if state.get("route") == "direct" and not state.get("last_error"):
         return "done"
     if state.get("last_error"):
+        if state.get("fatal_error"):
+            return "fail_explain"
         if state.get("retries", 0) < state.get("max_retries", 3):
             return "retry"
         return "fail_explain"
@@ -229,14 +255,23 @@ def _route_after_execute(state: AgentState) -> str:
 
 def generate_chart_and_explain_node(state: AgentState) -> Dict[str, Any]:
     if state.get("last_error"):
-        return {
-            "answer": (
+        if state.get("fatal_error"):
+            msg = (
+                "Database access error while reading your dataset. "
+                "Please refresh the page or check the database connection health."
+            )
+        else:
+            msg = (
                 "I wasn't able to run that analysis cleanly after "
                 f"{state.get('retries', 0)} attempts. Last error: {state['last_error']}. "
                 "Try rephrasing your question or specifying the exact column names from the sidebar."
-            ),
+            )
+        return {
+            "answer": msg,
             "plotly_json": None,
-            "warning": f"Query failed after {state.get('retries', 0)} retries.",
+            "warning": state["last_error"] if state.get("fatal_error") else f"Query failed after {state.get('retries', 0)} retries.",
+            "confidence": "check",
+            "verification_note": "Query execution failed — review details.",
         }
 
     df = state.get("result_df")

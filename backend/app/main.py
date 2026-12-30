@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.business_routes import router as business_router
 from app.api.routes import router
 from app.core.config import get_settings
+from app.db.connection import ensure_readonly_grants
 from app.db.models import init_db
 
 settings = get_settings()
@@ -24,6 +25,7 @@ async def lifespan(_app: FastAPI):
     try:
         init_db()
         logger.info("Metadata tables initialized successfully.")
+        ensure_readonly_grants()
     except Exception as exc:
         logger.warning(
             "Database initialization skipped at startup (check backend/.env): %s", exc

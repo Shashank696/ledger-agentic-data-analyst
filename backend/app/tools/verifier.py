@@ -48,6 +48,17 @@ def _matches_pool(candidate: float, pool: Set[float]) -> bool:
     return False
 
 
+_ERROR_REFUSAL_PATTERN = re.compile(
+    r"(insufficient privileges|permission denied|permission restrictions|"
+    r"unable to access the database|database access error|failed after \d+ retries)",
+    re.IGNORECASE,
+)
+
+
+def is_error_refusal_text(text: str) -> bool:
+    return bool(text and _ERROR_REFUSAL_PATTERN.search(text))
+
+
 def verify_answer_numbers(
     answer: str,
     preview: Optional[TablePreview],
@@ -58,6 +69,14 @@ def verify_answer_numbers(
     user_message: str = "",
 ) -> Dict[str, Any]:
     """Cross-check significant numeric claims in `answer` against executed tool output."""
+    if is_error_refusal_text(answer):
+        return {
+            "verified": False,
+            "confidence": "check",
+            "unverified_numbers": [],
+            "verification_note": "Answer reports a database/permission error — not verified.",
+        }
+
     if not answer or (preview is None and analytics_summary is None):
         return {
             "verified": True,

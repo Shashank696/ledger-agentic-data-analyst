@@ -442,20 +442,37 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    async function init() {
+    let cancelled = false;
+    let retryTimer = null;
+
+    async function init(attempt = 1) {
       try {
         const h = await checkHealth();
+        if (cancelled) return;
         setHealth(h);
         const list = await fetchDatasets();
+        if (cancelled) return;
         setDatasets(list);
         if (list.length > 0) {
           await handleSelectDataset(list[0].id);
         }
       } catch (err) {
-        setHealth({ status: "offline", error: err.message });
+        if (cancelled) return;
+        // Gently retry while a sleeping free-tier server wakes up (up to 6 tries)
+        if (attempt < 6) {
+          setHealth({ status: "waking", error: err.message });
+          retryTimer = setTimeout(() => init(attempt + 1), 5000);
+        } else {
+          setHealth({ status: "offline", error: err.message });
+        }
       }
     }
+
     init();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, []);
 
   async function handleSelectDataset(datasetId, { forceRefresh = false } = {}) {
@@ -941,18 +958,20 @@ export default function App() {
   const statusDotClass =
     health?.status === "offline"
       ? "offline"
-      : health?.status === "degraded"
+      : health?.status === "degraded" || health?.status === "waking"
         ? "warn"
         : "";
 
   const statusLabel =
     health?.status === "offline"
       ? "Service offline"
-      : health?.status === "degraded"
-        ? "Database needs attention"
-        : health
-          ? "Ready"
-          : "Starting up...";
+      : health?.status === "waking"
+        ? "Waking up server..."
+        : health?.status === "degraded"
+          ? "Database needs attention"
+          : health
+            ? "Ready"
+            : "Starting up...";
 
   return (
     <div

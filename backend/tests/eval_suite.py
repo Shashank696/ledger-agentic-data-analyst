@@ -331,7 +331,74 @@ def main():
     us_date_col = next(c for c in us_ing["columns"] if c.name == "order_date")
     check("ingest.us_mmddyyyy_dates", us_date_col.inferred_type in ("date", "datetime"))
 
-    # 19. LangGraph compilation
+    # 19. Permanent permission-recovery, role extraction, internal table & history hygiene checks
+    from unittest.mock import patch
+    from app.agent.graph import _is_non_retryable_db_error
+    from app.api.routes import _load_history
+    from app.db.connection import extract_pg_role_name
+    import app.tools.sql_executor as sql_exec_mod
+
+    for internal_tbl in ("dashboard_items", "alert_rules"):
+        blk = False
+        try:
+            validate_sql_query(f"SELECT * FROM {internal_tbl}", tbl)
+        except SQLSecurityError:
+            blk = True
+        check(f"security.block_{internal_tbl}", blk)
+
+    check(
+        "connection.extracts_supabase_pooler_role",
+        extract_pg_role_name("postgresql://analyst_readonly.yxzqubxwrtmkfqnpgvzu:pw@aws-1-eu-west-1.pooler.supabase.com:5432/postgres")
+        == "analyst_readonly"
+        and extract_pg_role_name("postgresql://readonly_user:pw@localhost:5432/db") == "readonly_user"
+        and extract_pg_role_name("sqlite:///test.db") is None,
+    )
+
+    v_err = verify_answer_numbers(
+        "I am currently unable to access the database table due to insufficient privileges.",
+        preview=None,
+    )
+    check("verifier.flags_permission_error_not_verified", v_err["verified"] is False and v_err["confidence"] == "check")
+
+    check(
+        "agent.detects_fatal_db_error",
+        _is_non_retryable_db_error(RuntimeError("psycopg2.errors.InsufficientPrivilege: permission denied for table x")),
+    )
+
+    # Confirm _load_history drops poisoned error replies so they cannot corrupt future turns
+    err_sess = ChatSession(dataset_id=ds.id)
+    db.add(err_sess)
+    db.commit()
+    db.refresh(err_sess)
+    db.add(ChatMessage(session_id=err_sess.id, role="user", content="Summary stats?"))
+    db.add(
+        ChatMessage(
+            session_id=err_sess.id,
+            role="assistant",
+            content="I am currently unable to access the database table due to insufficient privileges.",
+            route="direct",
+        )
+    )
+    db.add(ChatMessage(session_id=err_sess.id, role="user", content="Try again"))
+    db.commit()
+    hist_clean = _load_history(db, err_sess.id)
+    check("routes.filters_poisoned_error_history", len(hist_clean) == 2 and all(m["role"] == "user" for m in hist_clean))
+
+    # Confirm sql_executor self-heals when readonly engine raises InsufficientPrivilege
+    real_run = sql_exec_mod._run_select_on_engine
+    call_count = {"n": 0}
+
+    def flaky_run(engine, safe_sql, row_cap, timeout_ms):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("InsufficientPrivilege: permission denied for table " + tbl)
+        return real_run(engine, safe_sql, row_cap, timeout_ms)
+
+    with patch.object(sql_exec_mod, "_run_select_on_engine", side_effect=flaky_run):
+        healed_df, _healed_pv, _ = execute_readonly_sql(f'SELECT COUNT(*) AS cnt FROM "{tbl}"', tbl)
+    check("sql.self_heal_permission_fallback", len(healed_df) == 1 and int(healed_df.iloc[0]["cnt"]) == 6 and call_count["n"] == 2)
+
+    # 20. LangGraph compilation
     graph = get_agent_graph()
     check("agent.langgraph_compile", graph is not None)
 

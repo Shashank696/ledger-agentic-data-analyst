@@ -5,6 +5,7 @@ backed by read-only SQL queries against the active dataset table.
 """
 
 from typing import Any, Dict, List, Optional, Tuple
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -192,7 +193,15 @@ def run_forecast_timeseries(
     periods = max(1, min(int(periods), 12))
 
     df, safe_sql = _load_bounded_columns(table_name, [d_col, v_col])
-    df[d_col] = pd.to_datetime(df[d_col], errors="coerce")
+    raw_dates = df[d_col]
+    if pd.api.types.is_datetime64_any_dtype(raw_dates):
+        df[d_col] = raw_dates
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            p_dmy = pd.to_datetime(raw_dates, errors="coerce", dayfirst=True)
+            p_mdy = pd.to_datetime(raw_dates, errors="coerce", dayfirst=False)
+        df[d_col] = p_mdy if p_mdy.notna().mean() > p_dmy.notna().mean() else p_dmy
     df[v_col] = pd.to_numeric(df[v_col], errors="coerce")
     df = df.dropna(subset=[d_col, v_col])
 
@@ -208,6 +217,10 @@ def run_forecast_timeseries(
         # Fall back to daily aggregation if monthly collapses to 1 point
         pd_freq = "D"
         grouped = df.set_index(d_col)[v_col].resample(pd_freq).sum().reset_index()
+        grouped = grouped[grouped[v_col] != 0].reset_index(drop=True)
+
+    if len(grouped) < 2:
+        raise ValueError("Need at least 2 distinct time periods to build a forecast.")
 
     x = np.arange(len(grouped), dtype=float)
     y = grouped[v_col].astype(float).values

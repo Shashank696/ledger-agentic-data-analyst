@@ -1,6 +1,7 @@
 """Safe, table-scoped, read-only SQL validator and executor."""
 
 from decimal import Decimal
+import logging
 import re
 from typing import Any, Dict, List, Set, Tuple
 
@@ -10,7 +11,9 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.core.schemas import TablePreview
-from app.db.connection import get_readonly_engine
+from app.db.connection import ensure_readonly_grants, get_readonly_engine, get_write_engine
+
+logger = logging.getLogger(__name__)
 
 FORBIDDEN_KEYWORDS = re.compile(
     r"\b("
@@ -27,7 +30,7 @@ FORBIDDEN_SCHEMAS = re.compile(
     re.IGNORECASE,
 )
 
-INTERNAL_TABLES = {"datasets", "chat_sessions", "chat_messages"}
+INTERNAL_TABLES = {"datasets", "chat_sessions", "chat_messages", "dashboard_items", "alert_rules"}
 
 
 class SQLSecurityError(ValueError):
@@ -198,23 +201,70 @@ def dataframe_to_preview(df: pd.DataFrame, max_rows: int = 50, truncated: bool =
     )
 
 
+def _is_permission_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "insufficientprivilege" in msg
+        or "insufficient privilege" in msg
+        or "permission denied" in msg
+    )
+
+
+def _run_select_on_engine(engine, safe_sql: str, row_cap: int, timeout_ms: int) -> Tuple[List[str], list]:
+    with engine.connect() as conn:
+        if engine.dialect.name == "postgresql":
+            # Enforce engine-level read-only lock & timeout even behind Supabase poolers
+            conn.execute(text("SET LOCAL transaction_read_only = on"))
+            conn.execute(text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+        result = conn.execute(text(safe_sql))
+        columns = list(result.keys())
+        fetched = result.fetchmany(row_cap + 1)
+    return columns, fetched
+
+
 def execute_readonly_sql(
     sql: str,
     allowed_table: str,
     max_rows: int | None = None,
 ) -> Tuple[pd.DataFrame, TablePreview, str]:
-    """Validate and execute read-only SQL with row cap and timeout."""
+    """Validate and execute read-only SQL with row cap, timeout, and permission self-healing."""
     settings = get_settings()
     row_cap = max_rows if max_rows is not None else settings.max_sql_rows
+    timeout_ms = int(settings.sql_timeout_ms)
     safe_sql = validate_sql_query(sql, allowed_table)
-    engine = get_readonly_engine()
+    ro_engine = get_readonly_engine()
 
-    with engine.connect() as conn:
-        if engine.dialect.name == "postgresql":
-            conn.execute(text(f"SET LOCAL statement_timeout = {int(settings.sql_timeout_ms)}"))
-        result = conn.execute(text(safe_sql))
-        columns = list(result.keys())
-        fetched = result.fetchmany(row_cap + 1)
+    try:
+        columns, fetched = _run_select_on_engine(ro_engine, safe_sql, row_cap, timeout_ms)
+    except Exception as exc:
+        if not (_is_permission_error(exc) and allowed_table.startswith("dataset_")):
+            raise
+        logger.warning(
+            "Read-only SELECT permission denied on '%s'; attempting auto-grant self-heal: %s",
+            allowed_table,
+            exc,
+        )
+        # Step 1: auto-grant SELECT to the actual READONLY_DB_URL role and retry
+        granted = ensure_readonly_grants(allowed_table)
+        if granted > 0:
+            try:
+                columns, fetched = _run_select_on_engine(ro_engine, safe_sql, row_cap, timeout_ms)
+            except Exception as retry_exc:
+                if not _is_permission_error(retry_exc):
+                    raise
+                exc = retry_exc
+            else:
+                granted = -1  # sentinel: succeeded on retry!
+
+        if granted != -1:
+            # Step 2: only for validated SELECT/WITH on dataset_* tables (e.g. legacy table
+            # owned by postgres instead of analyst_ingest), execute inside an engine-enforced
+            # READ ONLY transaction with strict statement_timeout.
+            logger.warning(
+                "Falling back to READ ONLY transaction for validated query on legacy table '%s'.",
+                allowed_table,
+            )
+            columns, fetched = _run_select_on_engine(get_write_engine(), safe_sql, row_cap, timeout_ms)
 
     truncated = len(fetched) > row_cap
     if truncated:

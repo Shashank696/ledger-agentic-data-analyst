@@ -25,10 +25,16 @@ from app.core.schemas import (
     SessionHistoryResponse,
     TablePreview,
 )
-from app.db.connection import check_db_health, get_write_engine, get_write_session
+from app.db.connection import (
+    check_db_health,
+    check_readonly_health,
+    get_write_engine,
+    get_write_session,
+)
 from app.db.models import ChatMessage, ChatSession, Dataset
 from app.tools.ingestion import ingest_file, inspect_uploaded_structure, list_excel_sheets
 from app.tools.sql_executor import execute_readonly_sql
+from app.tools.verifier import is_error_refusal_text
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -38,10 +44,13 @@ router = APIRouter()
 def health_check():
     settings = get_settings()
     db_status = check_db_health()
+    ro_status = check_readonly_health()
+    all_ok = db_status["status"] == "ok" and ro_status["status"] == "ok"
     return {
-        "status": "ok" if db_status["status"] == "ok" else "degraded",
+        "status": "ok" if all_ok else "degraded",
         "app": settings.app_name,
         "db": db_status,
+        "readonly_db": ro_status,
         "separate_db_roles": settings.uses_separate_db_roles,
         "llm_configured": bool(settings.gemini_api_key or settings.groq_api_key),
         "llm_model": settings.llm_model,
@@ -349,7 +358,12 @@ def _load_history(db: Session, session_id: str, limit: int = 8) -> List[Dict[str
         .all()
     )
     msgs.reverse()
-    return [{"role": m.role, "content": m.content} for m in msgs]
+    # Filter out old transient DB/permission error replies so they never poison future turns
+    return [
+        {"role": m.role, "content": m.content}
+        for m in msgs
+        if not (m.role == "assistant" and is_error_refusal_text(m.content))
+    ]
 
 
 def _prepare_agent_state(db: Session, req: ChatRequest) -> tuple[Dataset, ChatSession, dict]:
@@ -391,6 +405,9 @@ def _persist_assistant_message(db: Session, session_id: str, dataset_id: str, st
     warning = state.get("warning")
     confidence = state.get("confidence") or "high"
     verification_note = state.get("verification_note")
+    if is_error_refusal_text(answer):
+        confidence = "check"
+        verification_note = verification_note or "Error reply — not verified."
     is_cached = bool(state.get("cached", False))
 
     msg = ChatMessage(
@@ -439,7 +456,11 @@ def chat_with_dataset(req: ChatRequest, db: Session = Depends(get_write_session)
         logger.exception("Agent failed for dataset %s", ds.id)
         raise HTTPException(status_code=500, detail=str(exc))
 
-    if final_state.get("confidence") in ("high", "medium") and not final_state.get("last_error"):
+    if (
+        final_state.get("confidence") in ("high", "medium")
+        and not final_state.get("last_error")
+        and not is_error_refusal_text(final_state.get("answer") or "")
+    ):
         query_cache.set(ds.id, req.message, final_state)
     return _persist_assistant_message(db, session.id, ds.id, final_state)
 
@@ -463,7 +484,11 @@ def chat_stream(req: ChatRequest, db: Session = Depends(get_write_session)):
                     yield f"data: {json.dumps(item)}\n\n"
                 elif item["type"] == "final":
                     st = item["state"]
-                    if st.get("confidence") in ("high", "medium") and not st.get("last_error"):
+                    if (
+                        st.get("confidence") in ("high", "medium")
+                        and not st.get("last_error")
+                        and not is_error_refusal_text(st.get("answer") or "")
+                    ):
                         query_cache.set(ds.id, req.message, st)
                     resp = _persist_assistant_message(db, session.id, ds.id, st)
                     yield f"data: {json.dumps({'type': 'result', 'payload': resp.model_dump()})}\n\n"
