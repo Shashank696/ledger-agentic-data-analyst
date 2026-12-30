@@ -548,6 +548,11 @@ def ingest_file(
         try:
             with raw_conn.cursor() as cur:
                 cur.copy_expert(copy_sql, csv_buf, size=65536)
+                # Ensure dedicated read-only role can SELECT newly created tables
+                # (needed on Supabase where ALTER DEFAULT PRIVILEGES FOR ROLE is restricted).
+                cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'analyst_readonly'")
+                if cur.fetchone():
+                    cur.execute(f'GRANT SELECT ON TABLE "{table_name}" TO analyst_readonly')
             raw_conn.commit()
         except Exception:
             raw_conn.rollback()
