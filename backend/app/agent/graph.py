@@ -278,7 +278,22 @@ def generate_chart_and_explain_node(state: AgentState) -> Dict[str, Any]:
     preview = state.get("table_preview")
     analytics_summary = state.get("analytics_summary")
 
-    # Fast path: single-row scalar SQL results (e.g., COUNT(*), SUM(...)) skip the 2nd LLM call!
+    # Fast path 1: 0-row SQL results skip the 2nd LLM call!
+    if (
+        state.get("route") == "sql"
+        and preview is not None
+        and len(preview.rows) == 0
+        and not analytics_summary
+    ):
+        return {
+            "answer": "No matching records were found in your dataset for that query.",
+            "plotly_json": None,
+            "warning": None,
+            "confidence": "high",
+            "verification_note": "Verified — 0 rows matched.",
+        }
+
+    # Fast path 2: single-row scalar SQL results (e.g., COUNT(*), SUM(...)) skip the 2nd LLM call!
     if (
         state.get("route") == "sql"
         and preview is not None
@@ -416,12 +431,20 @@ def run_analyst_agent(initial_state: AgentState) -> Dict[str, Any]:
     final_state = graph.invoke(initial_state)
     latency_ms = int((time.perf_counter() - start) * 1000)
     final_state["latency_ms"] = latency_ms
+    logger.info(
+        "Agent finished (route=%s, retries=%d, total=%dms)",
+        final_state.get("route"),
+        int(final_state.get("retries", 0)),
+        latency_ms,
+    )
     return final_state
 
 
 def stream_analyst_agent(initial_state: AgentState) -> Generator[Dict[str, Any], None, None]:
     """Yield live step status events while executing the LangGraph workflow."""
     start = time.perf_counter()
+    last_ts = start
+    node_timings: List[str] = []
     graph = get_agent_graph()
     status_labels = {
         "load_context": "Loading dataset schema & conversation context...",
@@ -433,6 +456,9 @@ def stream_analyst_agent(initial_state: AgentState) -> Generator[Dict[str, Any],
     accumulated: Dict[str, Any] = dict(initial_state)
     for event in graph.stream(initial_state, stream_mode="updates"):
         for node_name, update in event.items():
+            now = time.perf_counter()
+            node_timings.append(f"{node_name}={int((now - last_ts) * 1000)}ms")
+            last_ts = now
             accumulated.update(update)
             yield {
                 "type": "status",
@@ -442,5 +468,13 @@ def stream_analyst_agent(initial_state: AgentState) -> Generator[Dict[str, Any],
                 "route": accumulated.get("route"),
             }
 
-    accumulated["latency_ms"] = int((time.perf_counter() - start) * 1000)
+    total_ms = int((time.perf_counter() - start) * 1000)
+    accumulated["latency_ms"] = total_ms
+    logger.info(
+        "Agent stream finished (route=%s, retries=%d, total=%dms | %s)",
+        accumulated.get("route"),
+        int(accumulated.get("retries", 0)),
+        total_ms,
+        ", ".join(node_timings),
+    )
     yield {"type": "final", "state": accumulated}

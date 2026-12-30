@@ -397,6 +397,23 @@ def main():
     with patch.object(sql_exec_mod, "_run_select_on_engine", side_effect=flaky_run):
         healed_df, _healed_pv, _ = execute_readonly_sql(f'SELECT COUNT(*) AS cnt FROM "{tbl}"', tbl)
     check("sql.self_heal_permission_fallback", len(healed_df) == 1 and int(healed_df.iloc[0]["cnt"]) == 6 and call_count["n"] == 2)
+    check("sql.legacy_table_cached", tbl.lower() in sql_exec_mod._legacy_fallback_tables)
+    sql_exec_mod.clear_table_permission_cache(tbl)
+    check("sql.legacy_cache_cleared", tbl.lower() not in sql_exec_mod._legacy_fallback_tables)
+
+    # Confirm 0-row fast path skips the 2nd LLM call
+    from app.agent.graph import generate_chart_and_explain_node
+    from app.core.schemas import TablePreview
+
+    empty_out = generate_chart_and_explain_node(
+        {
+            "route": "sql",
+            "table_preview": TablePreview(columns=["city"], rows=[], returned_rows=0, truncated=False),
+            "analytics_summary": None,
+            "last_error": None,
+        }
+    )
+    check("graph.zero_row_fast_path", "No matching records" in empty_out["answer"] and empty_out["confidence"] == "high")
 
     # 20. LangGraph compilation
     graph = get_agent_graph()

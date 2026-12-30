@@ -32,4 +32,6 @@ services:
       - key: SQL_TIMEOUT_MS
         value: "5000"
       - key: MAX_AGENT_RETRIES
-        value: "3"
+        value: "2"
+      - key: LLM_TIMEOUT_SECONDS
+        value: "12"

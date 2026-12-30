@@ -33,7 +33,7 @@ from app.db.connection import (
 )
 from app.db.models import ChatMessage, ChatSession, Dataset
 from app.tools.ingestion import ingest_file, inspect_uploaded_structure, list_excel_sheets
-from app.tools.sql_executor import execute_readonly_sql
+from app.tools.sql_executor import clear_table_permission_cache, execute_readonly_sql
 from app.tools.verifier import is_error_refusal_text
 
 logger = logging.getLogger(__name__)
@@ -329,6 +329,7 @@ def delete_dataset(dataset_id: str, db: Session = Depends(get_write_session)):
     db.delete(ds)
     db.commit()
     query_cache.invalidate_dataset(dataset_id)
+    clear_table_permission_cache(table_name)
 
     return {"deleted": True, "dataset_id": dataset_id}
 
@@ -374,10 +375,6 @@ def _prepare_agent_state(db: Session, req: ChatRequest) -> tuple[Dataset, ChatSe
     session = _get_or_create_session(db, ds.id, req.session_id)
     history = _load_history(db, session.id)
 
-    # Persist user message immediately
-    db.add(ChatMessage(session_id=session.id, role="user", content=req.message))
-    db.commit()
-
     cols = [ColumnMeta(**c) for c in (ds.column_schema_json or {}).get("columns", [])]
     dialect = get_write_engine().dialect.name
     initial_state = {
@@ -394,7 +391,13 @@ def _prepare_agent_state(db: Session, req: ChatRequest) -> tuple[Dataset, ChatSe
     return ds, session, initial_state
 
 
-def _persist_assistant_message(db: Session, session_id: str, dataset_id: str, state: dict) -> ChatResponse:
+def _persist_assistant_message(
+    db: Session,
+    session_id: str,
+    dataset_id: str,
+    state: dict,
+    user_message: Optional[str] = None,
+) -> ChatResponse:
     preview: Optional[TablePreview] = state.get("table_preview")
     route = state.get("route") or "direct"
     answer = state.get("answer") or "I could not generate an answer."
@@ -409,6 +412,10 @@ def _persist_assistant_message(db: Session, session_id: str, dataset_id: str, st
         confidence = "check"
         verification_note = verification_note or "Error reply — not verified."
     is_cached = bool(state.get("cached", False))
+
+    # Batch user + assistant insert into ONE DB commit to cut cross-region latency in half
+    if user_message is not None:
+        db.add(ChatMessage(session_id=session_id, role="user", content=user_message))
 
     msg = ChatMessage(
         session_id=session_id,
@@ -448,7 +455,7 @@ def chat_with_dataset(req: ChatRequest, db: Session = Depends(get_write_session)
     if cached_state is not None:
         cached_state["cached"] = True
         cached_state["latency_ms"] = 5
-        return _persist_assistant_message(db, session.id, ds.id, cached_state)
+        return _persist_assistant_message(db, session.id, ds.id, cached_state, user_message=req.message)
 
     try:
         final_state = run_analyst_agent(initial_state)
@@ -462,7 +469,7 @@ def chat_with_dataset(req: ChatRequest, db: Session = Depends(get_write_session)
         and not is_error_refusal_text(final_state.get("answer") or "")
     ):
         query_cache.set(ds.id, req.message, final_state)
-    return _persist_assistant_message(db, session.id, ds.id, final_state)
+    return _persist_assistant_message(db, session.id, ds.id, final_state, user_message=req.message)
 
 
 @router.post("/chat/stream")
@@ -475,7 +482,7 @@ def chat_stream(req: ChatRequest, db: Session = Depends(get_write_session)):
             hit = dict(cached_state)
             hit["cached"] = True
             hit["latency_ms"] = 5
-            resp = _persist_assistant_message(db, session.id, ds.id, hit)
+            resp = _persist_assistant_message(db, session.id, ds.id, hit, user_message=req.message)
             yield f"data: {json.dumps({'type': 'result', 'payload': resp.model_dump()})}\n\n"
             return
         try:
@@ -490,7 +497,7 @@ def chat_stream(req: ChatRequest, db: Session = Depends(get_write_session)):
                         and not is_error_refusal_text(st.get("answer") or "")
                     ):
                         query_cache.set(ds.id, req.message, st)
-                    resp = _persist_assistant_message(db, session.id, ds.id, st)
+                    resp = _persist_assistant_message(db, session.id, ds.id, st, user_message=req.message)
                     yield f"data: {json.dumps({'type': 'result', 'payload': resp.model_dump()})}\n\n"
         except Exception as exc:
             logger.exception("Streaming agent failed")

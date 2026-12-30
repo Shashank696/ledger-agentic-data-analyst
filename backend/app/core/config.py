@@ -46,6 +46,8 @@ class Settings(BaseModel):
     )
 
     # LLM settings
+    llm_provider: str = Field(default_factory=lambda: os.getenv("LLM_PROVIDER", "auto").strip().lower())
+    llm_timeout_seconds: float = Field(default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SECONDS", "12")))
     gemini_api_key: str | None = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY") or None)
     llm_model: str = Field(default_factory=lambda: os.getenv("LLM_MODEL", "gemini-3.5-flash-lite"))
     groq_api_key: str | None = Field(default_factory=lambda: os.getenv("GROQ_API_KEY") or None)
@@ -56,7 +58,7 @@ class Settings(BaseModel):
     max_upload_rows: int = Field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_ROWS", "100000")))
     max_sql_rows: int = Field(default_factory=lambda: int(os.getenv("MAX_SQL_ROWS", "500")))
     sql_timeout_ms: int = Field(default_factory=lambda: int(os.getenv("SQL_TIMEOUT_MS", "5000")))
-    max_agent_retries: int = Field(default_factory=lambda: int(os.getenv("MAX_AGENT_RETRIES", "3")))
+    max_agent_retries: int = Field(default_factory=lambda: int(os.getenv("MAX_AGENT_RETRIES", "2")))
     dataset_ttl_days: int = Field(default_factory=lambda: int(os.getenv("DATASET_TTL_DAYS", "30")))
 
     # Uploads temp directory

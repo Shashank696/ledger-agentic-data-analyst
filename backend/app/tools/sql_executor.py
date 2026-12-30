@@ -15,6 +15,14 @@ from app.db.connection import ensure_readonly_grants, get_readonly_engine, get_w
 
 logger = logging.getLogger(__name__)
 
+# Remember legacy dataset tables that cannot be granted to READONLY_DB_URL by INGEST_DB_URL
+# so repeat queries skip 2 wasted failed permission round-trips per call.
+_legacy_fallback_tables: Set[str] = set()
+
+
+def clear_table_permission_cache(table_name: str) -> None:
+    _legacy_fallback_tables.discard(table_name.lower())
+
 FORBIDDEN_KEYWORDS = re.compile(
     r"\b("
     r"insert|update|delete|drop|alter|create|truncate|grant|revoke|"
@@ -234,37 +242,42 @@ def execute_readonly_sql(
     safe_sql = validate_sql_query(sql, allowed_table)
     ro_engine = get_readonly_engine()
 
-    try:
-        columns, fetched = _run_select_on_engine(ro_engine, safe_sql, row_cap, timeout_ms)
-    except Exception as exc:
-        if not (_is_permission_error(exc) and allowed_table.startswith("dataset_")):
-            raise
-        logger.warning(
-            "Read-only SELECT permission denied on '%s'; attempting auto-grant self-heal: %s",
-            allowed_table,
-            exc,
-        )
-        # Step 1: auto-grant SELECT to the actual READONLY_DB_URL role and retry
-        granted = ensure_readonly_grants(allowed_table)
-        if granted > 0:
-            try:
-                columns, fetched = _run_select_on_engine(ro_engine, safe_sql, row_cap, timeout_ms)
-            except Exception as retry_exc:
-                if not _is_permission_error(retry_exc):
-                    raise
-                exc = retry_exc
-            else:
-                granted = -1  # sentinel: succeeded on retry!
-
-        if granted != -1:
-            # Step 2: only for validated SELECT/WITH on dataset_* tables (e.g. legacy table
-            # owned by postgres instead of analyst_ingest), execute inside an engine-enforced
-            # READ ONLY transaction with strict statement_timeout.
+    tbl_key = allowed_table.lower()
+    if tbl_key in _legacy_fallback_tables:
+        columns, fetched = _run_select_on_engine(get_write_engine(), safe_sql, row_cap, timeout_ms)
+    else:
+        try:
+            columns, fetched = _run_select_on_engine(ro_engine, safe_sql, row_cap, timeout_ms)
+        except Exception as exc:
+            if not (_is_permission_error(exc) and allowed_table.startswith("dataset_")):
+                raise
             logger.warning(
-                "Falling back to READ ONLY transaction for validated query on legacy table '%s'.",
+                "Read-only SELECT permission denied on '%s'; attempting auto-grant self-heal: %s",
                 allowed_table,
+                exc,
             )
-            columns, fetched = _run_select_on_engine(get_write_engine(), safe_sql, row_cap, timeout_ms)
+            # Step 1: auto-grant SELECT to the actual READONLY_DB_URL role and retry
+            granted = ensure_readonly_grants(allowed_table)
+            if granted > 0:
+                try:
+                    columns, fetched = _run_select_on_engine(ro_engine, safe_sql, row_cap, timeout_ms)
+                except Exception as retry_exc:
+                    if not _is_permission_error(retry_exc):
+                        raise
+                    exc = retry_exc
+                else:
+                    granted = -1  # sentinel: succeeded on retry!
+
+            if granted != -1:
+                # Step 2: only for validated SELECT/WITH on dataset_* tables (e.g. legacy table
+                # owned by postgres instead of analyst_ingest), execute inside an engine-enforced
+                # READ ONLY transaction with strict statement_timeout.
+                _legacy_fallback_tables.add(tbl_key)
+                logger.warning(
+                    "Falling back to READ ONLY transaction for validated query on legacy table '%s' (cached).",
+                    allowed_table,
+                )
+                columns, fetched = _run_select_on_engine(get_write_engine(), safe_sql, row_cap, timeout_ms)
 
     truncated = len(fetched) > row_cap
     if truncated:
